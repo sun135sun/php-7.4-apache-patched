@@ -1,0 +1,85 @@
+name: php74-apache-patched
+
+# 觸發：改到映像相關檔案推上 main，或手動執行。
+# 不設排程重建：基底 debian bullseye 已 EOL，定期重建也拿不到新的系統套件更新。
+on:
+  push:
+    branches: [main]
+    paths:
+      - "php74-apache-patched/**"
+      - ".github/workflows/php74-apache-patched.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: php74-apache-patched-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/php
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # metadata-action 會把 owner 轉小寫（GHCR 只接受小寫），並自動帶 org.opencontainers.image.source 讓 package 連到這個 repo
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=7.4-apache-patched
+            type=raw,value=7.4.33-apache-cve-2026-109618-109619
+            type=sha,prefix=7.4-apache-patched-
+
+      # 先 build 到本機跑 smoke test，通過才推送；第二次 build 走 cache 不會重新編譯
+      - name: Build (local)
+        uses: docker/build-push-action@v6
+        with:
+          context: php74-apache-patched
+          platforms: linux/amd64
+          load: true
+          tags: php:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test
+        run: |
+          set -eux
+          docker run --rm php:test php -v | grep -F 'PHP 7.4.33'
+          docker run --rm php:test php -m
+          # max_multipart_body_parts 是修補新增的 ini，未修補的 7.4.33 沒有（ini_get 回傳 false）
+          test "$(docker run --rm php:test php -r 'var_export(ini_get("max_multipart_body_parts"));')" = "'-1'"
+          # 確認 docker-php-source 解出來的是修補後原始碼（之後 docker-php-ext-install 用的就是這份）
+          docker run --rm php:test sh -euxc 'docker-php-source extract; grep -q zend_mm_safe_error_ex /usr/src/php/Zend/zend_alloc.h; docker-php-source delete'
+          docker run --rm php:test sh -euxc 'docker-php-ext-install -j"$(nproc)" pdo_mysql && php -m | grep -qx pdo_mysql'
+          docker run -d --name web -p 8080:80 php:test
+          docker exec web sh -c 'echo "<?php echo PHP_VERSION;" > /var/www/html/index.php'
+          for i in $(seq 1 10); do curl -fsS http://localhost:8080/ && break || sleep 1; done
+          test "$(curl -fsS http://localhost:8080/)" = "7.4.33"
+          docker rm -f web
+
+      - name: Push
+        uses: docker/build-push-action@v6
+        with:
+          context: php74-apache-patched
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha

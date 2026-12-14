@@ -1,0 +1,3 @@
+# 映像內的 shell 腳本與 .patch 必須是 LF：CRLF 會讓腳本無法執行、patch 套用失敗（Windows 上 git 預設可能轉 CRLF）
+php74-apache-patched/** text eol=lf
+.github/** text eol=lf

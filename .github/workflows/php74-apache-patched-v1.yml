@@ -1,0 +1,116 @@
+name: php74-apache-patched-v1
+
+# v1 = Remi 安全移植分支版，與原本的 php74-apache-patched（只有 PHP2Shell 修補）分開部署（q4），
+# 兩者 tag 不重疊，原本的映像與 tag 不受這個 workflow 影響，可隨時切回。
+# 觸發：改到 v1 相關檔案推上 main / dev，或手動執行。
+# 不設排程重建：基底 debian bullseye 已 EOL，定期重建也拿不到新的系統套件更新。
+on:
+  push:
+    branches: [main, dev]
+    paths:
+      - "php74-apache-patched-v1/**"
+      - "scripts/**"
+      - "tests/**"
+      - ".github/workflows/php74-apache-patched-v1.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: php74-apache-patched-v1-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/php
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # 先 build 到本機跑 smoke test，通過才推送；第二次 build 走 cache 不會重新編譯
+      - name: Build (local)
+        uses: docker/build-push-action@v6
+        with:
+          context: php74-apache-patched-v1
+          platforms: linux/amd64
+          load: true
+          tags: php:test
+          # 指定 scope：預設 scope 與原本的 workflow 共用，兩個映像會互相覆蓋快取
+          cache-from: type=gha,scope=php74-apache-patched-v1
+          cache-to: type=gha,mode=max,scope=php74-apache-patched-v1
+
+      - name: Smoke test
+        run: |
+          set -eux
+          docker run --rm php:test php -v | grep -F 'PHP 7.4.33'
+          docker run --rm php:test php -m
+          # max_multipart_body_parts 是修補新增的 ini，未修補的 7.4.33 沒有（ini_get 回傳 false）
+          test "$(docker run --rm php:test php -r 'var_export(ini_get("max_multipart_body_parts"));')" = "'-1'"
+          # GHSA-658j-r8rw-q6mx：上傳進度改為預設關閉（PHP2Shell 修補另外在程式內整個停用，設 ini 也開不回來）
+          test "$(docker run --rm php:test php -r 'var_export(ini_get("session.upload_progress.enabled"));')" = "'0'"
+          # 確認 docker-php-source 解出來的是修補後原始碼（之後 docker-php-ext-install 用的就是這份），
+          # 後兩項檢查 Dockerfile 用 re2c 重新產生的 .c 有包含 .re 的修補
+          docker run --rm php:test sh -euxc '
+            docker-php-source extract; cd /usr/src/php
+            grep -q zend_mm_safe_error_ex Zend/zend_alloc.h
+            grep -qF "isalnum((unsigned char)s.cur[-len - 1])" ext/pdo/pdo_sql_parser.c
+            grep -qF "tolower((unsigned char)*q)" ext/standard/url_scanner_ex.c
+            docker-php-source delete'
+          docker run --rm php:test sh -euxc 'docker-php-ext-install -j"$(nproc)" pdo_mysql && php -m | grep -qx pdo_mysql'
+          docker run -d --name web -p 8080:80 php:test
+          docker exec web sh -c 'echo "<?php echo PHP_VERSION;" > /var/www/html/index.php'
+          for i in $(seq 1 10); do curl -fsS http://localhost:8080/ && break || sleep 1; done
+          test "$(curl -fsS http://localhost:8080/)" = "7.4.33"
+          docker rm -f web
+
+      # 修補檔新增 / 修改的 .phpt，含 MySQL / PostgreSQL 連線測試與以非 root 執行的 apache2handler 測試
+      - name: Security tests
+        run: bash scripts/security-test.sh php:test php:test "$RUNNER_TEMP"
+
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-test-report
+          path: ${{ runner.temp }}/security-test-*.log
+          if-no-files-found: ignore
+
+      # 修補來源 commit 只寫在 Dockerfile 的 label，tag 從這裡取，更新修補時不用同步改 workflow
+      - id: patch
+        run: |
+          src="$(docker inspect -f '{{ index .Config.Labels "php.patched.source" }}' php:test)"
+          echo "short=$(printf '%s' "${src#*@}" | cut -c1-8)" >> "$GITHUB_OUTPUT"
+
+      # metadata-action 會把 owner 轉小寫（GHCR 只接受小寫），並自動帶 org.opencontainers.image.source 讓 package 連到這個 repo
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=7.4-apache-patched-v1
+            type=raw,value=7.4.33-apache-security-${{ steps.patch.outputs.short }}
+            type=sha,prefix=7.4-apache-patched-v1-
+
+      - name: Push
+        uses: docker/build-push-action@v6
+        with:
+          context: php74-apache-patched-v1
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=php74-apache-patched-v1

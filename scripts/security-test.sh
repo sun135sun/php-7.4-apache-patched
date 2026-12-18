@@ -6,7 +6,7 @@
 #   對照組：  scripts/security-test.sh php:7.4-apache php:test   （官方未修補版，預期大量失敗）
 #
 # 1. 用 tests/Dockerfile 在受測映像上裝擴充套件、放入修補後的測試檔。
-# 2. 起 MySQL 8.0 與 PostgreSQL 當測試伺服器（gb18030 SQL 注入、pgsql 跳脫等修補要連線才測得到）。
+# 2. 起 MySQL 5.7.44（與正式環境同版本，q6）與 PostgreSQL 當測試伺服器（gb18030 SQL 注入、pgsql 跳脫等修補要連線才測得到）。
 # 3. 以 www-data 執行 run-tests.php：apache2handler 測試拒絕以 root 執行（mod_php 情境）。
 # 4. 結束碼：有 FAIL / BORK / LEAK 就回 1；SKIP 需要另外看報告確認原因。
 set -euo pipefail
@@ -34,10 +34,9 @@ docker buildx build --builder "$(docker context show)" --load -f "$repo_root/tes
 	-t "$test_image" "$repo_root"
 
 docker network create "$name" > /dev/null
-# mysql_native_password：避免 caching_sha2_password 在非 TLS 連線下需要 RSA 金鑰交換，讓連線失敗被誤判成 SKIP
 docker run -d --name "$name-mysql" --network "$name" --network-alias mysql \
 	-e MYSQL_ROOT_PASSWORD=test -e MYSQL_DATABASE=test \
-	mysql:8.0 --default-authentication-plugin=mysql_native_password > /dev/null
+	mysql:5.7.44 > /dev/null
 docker run -d --name "$name-pgsql" --network "$name" --network-alias pgsql \
 	-e POSTGRES_PASSWORD=test -e POSTGRES_DB=test \
 	postgres:16 > /dev/null

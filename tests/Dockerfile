@@ -19,7 +19,9 @@ RUN set -eux; \
 	} > /etc/apt/sources.list; \
 	echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99archive
 
-# 擴充套件涵蓋修補有動到的部分；pdo_firebird / pdo_dblib 沒有測試伺服器，不裝。
+# 擴充套件涵蓋修補有動到的部分；pdo_firebird / pdo_dblib 沒有測試伺服器，不裝（正式環境也沒用，q6）。
+# 正式環境（下游 Dockerfile，q6）的 gd mysqli pdo_mysql bcmath exif zip、pecl redis-5.3.7、opcache 都包含在內：
+# 確認它們能用修補後的原始碼編譯，資安測試也在同樣載入這些擴充的情況下執行。
 # pcntl、sockets、zend_test 只有測試用到（測試內 fork 出 HTTP 伺服器、模擬斷線、檢查 libxml 全域狀態），不代表正式環境要裝。
 # locale：多位元組 shell 跳脫修補（GHSA-8w5p / GHSA-m3cg）與 escapeshellarg 測試要在這些編碼下執行，沒有就整批 SKIP。
 RUN set -eux; \
@@ -31,7 +33,10 @@ RUN set -eux; \
 	printf '%s\n' 'en_US.UTF-8 UTF-8' 'zh_CN.GBK GBK' 'zh_CN.GB18030 GB18030' 'ja_JP.EUC-JP EUC-JP' > /etc/locale.gen; \
 	locale-gen; \
 	docker-php-ext-configure gd --with-freetype --with-jpeg; \
-	docker-php-ext-install -j"$(nproc)" gd intl ldap mysqli opcache pcntl pdo_mysql pdo_pgsql pgsql soap sockets xsl zip; \
+	docker-php-ext-install -j"$(nproc)" bcmath exif gd intl ldap mysqli opcache pcntl pdo_mysql pdo_pgsql pgsql soap sockets xsl zip; \
+	pecl install redis-5.3.7; \
+	docker-php-ext-enable redis; \
+	rm -rf /tmp/pear; \
 # zend_test 的 config.m4 沒有設定 libxml，但核心有啟用 libxml（HAVE_LIBXML）會編到相關程式，單獨編譯時要自己補 include 路徑
 	CPPFLAGS="$(pkg-config --cflags libxml-2.0)" docker-php-ext-install zend_test
 
